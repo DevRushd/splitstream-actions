@@ -26,6 +26,18 @@ One workflow run closes one cycle. Everything below happens inside
    rule id followed by `-- <reason>`; the
    reason is mandatory, the waived finding stays visible as a low `suppressed`
    finding, and a malformed marker is reported as `invalid-suppression`.
+   Symbolic links are never followed; each one is reported with its
+   repository-relative path, raw target, and scope — `internal` (target inside),
+   `external` (target outside, medium severity, never read), or `unresolved`
+   (cyclic or too deep) — plus a `broken` flag. Reports appear as annotations,
+   in the job summary, in the JSON report (`symlinks`), and in SARIF.
+   The pull-request CI job runs the same scanner in incremental mode
+   (`--incremental --base <PR base SHA> --head <PR head SHA>`), scanning only
+   the added, modified, renamed, and copied files in the diff; deleted files
+   are skipped and symlinks are reported at their current path. If the base
+   commit or merge base is unavailable (shallow clone, unfetched branch), the
+   scan falls back to the full tree and logs why. See the
+   [developer guide](developer-guide.md#running-the-malware-scanner-locally).
 1. **Registry load**. `loadRegistry()` (`src/registry.ts`) reads the file at
    `config_path` (default `.github/splitstream.yml`) and validates it against
    the strict zod schema in `schemas/splitstream.schema.ts`. Invalid YAML, a

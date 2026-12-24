@@ -1,5 +1,5 @@
-import type { Finding, Severity } from './scanner.js';
-import { SCAN_RULES } from './scanner.js';
+import type { Finding, Severity, SymlinkReport } from './scanner.js';
+import { SCAN_RULES, formatSymlink, symlinkSeverity } from './scanner.js';
 
 /**
  * SARIF 2.1.0 exporter for scanner findings, so GitHub code scanning
@@ -14,6 +14,11 @@ const EXTRA_RULES: { id: string; message: string; severity: Severity }[] = [
   { id: 'high-entropy-string', message: 'High-entropy string may be a hardcoded credential', severity: 'medium' },
   { id: 'scan-limit', message: 'Line exceeded the scan length bound', severity: 'low' },
   { id: 'scan-timeout', message: 'File exceeded the scan time budget', severity: 'low' },
+  {
+    id: 'symlink',
+    message: 'Symbolic link reported; its target is never followed or scanned',
+    severity: 'medium',
+  },
 ];
 
 export function sarifLevel(severity: Severity): 'error' | 'warning' | 'note' {
@@ -36,7 +41,11 @@ export interface SarifLog {
   runs: unknown[];
 }
 
-export function toSarif(findings: Finding[], toolVersion = '0.1.0'): SarifLog {
+export function toSarif(
+  findings: Finding[],
+  toolVersion = '0.1.0',
+  symlinks: SymlinkReport[] = [],
+): SarifLog {
   const ruleDefs = [
     ...SCAN_RULES.map((r) => ({ id: r.id, message: r.message, severity: r.severity })),
     ...EXTRA_RULES,
@@ -49,6 +58,23 @@ export function toSarif(findings: Finding[], toolVersion = '0.1.0'): SarifLog {
     }
   }
   const ruleIndex = new Map(ruleDefs.map((r, i) => [r.id, i]));
+  const symlinkResults = symlinks.map((symlink) => ({
+    ruleId: 'symlink',
+    ruleIndex: ruleIndex.get('symlink'),
+    level: sarifLevel(symlinkSeverity(symlink)),
+    message: { text: formatSymlink(symlink) },
+    locations: [
+      {
+        physicalLocation: {
+          artifactLocation: { uri: symlink.path, uriBaseId: '%SRCROOT%' },
+          region: { startLine: 1 },
+        },
+      },
+    ],
+    partialFingerprints: {
+      primaryLocationLineHash: `symlink:${symlink.path}:${symlink.target}`,
+    },
+  }));
 
   return {
     $schema: SARIF_SCHEMA,
@@ -68,24 +94,27 @@ export function toSarif(findings: Finding[], toolVersion = '0.1.0'): SarifLog {
             })),
           },
         },
-        results: findings.map((f) => ({
-          ruleId: f.rule,
-          ruleIndex: ruleIndex.get(f.rule),
-          level: sarifLevel(f.severity),
-          message: { text: f.commit ? `${f.message} (introduced in commit ${f.commit})` : f.message },
-          locations: [
-            {
-              physicalLocation: {
-                artifactLocation: { uri: f.file, uriBaseId: '%SRCROOT%' },
-                region: { startLine: Math.max(1, f.line) },
+        results: [
+          ...findings.map((f) => ({
+            ruleId: f.rule,
+            ruleIndex: ruleIndex.get(f.rule),
+            level: sarifLevel(f.severity),
+            message: { text: f.commit ? `${f.message} (introduced in commit ${f.commit})` : f.message },
+            locations: [
+              {
+                physicalLocation: {
+                  artifactLocation: { uri: f.file, uriBaseId: '%SRCROOT%' },
+                  region: { startLine: Math.max(1, f.line) },
+                },
               },
+            ],
+            partialFingerprints: {
+              primaryLocationLineHash: `${f.rule}:${f.file}:${f.commit ?? ''}:${f.snippet}`,
             },
-          ],
-          partialFingerprints: {
-            primaryLocationLineHash: `${f.rule}:${f.file}:${f.commit ?? ''}:${f.snippet}`,
-          },
-          ...(f.commit ? { properties: { commit: f.commit } } : {}),
-        })),
+            ...(f.commit ? { properties: { commit: f.commit } } : {}),
+          })),
+          ...symlinkResults,
+        ],
       },
     ],
   };

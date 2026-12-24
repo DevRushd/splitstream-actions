@@ -65,7 +65,8 @@ inputs:
       Scan the checked-out repository for malware indicators (leaked keys,
       download-and-run shell lines, reverse shells, cryptominers, obfuscated
       eval) before computing the manifest. Fails the run on high/critical
-      findings. Set to "false" to skip.
+      findings. Symbolic links are reported (path, target, inside/outside)
+      and never followed or scanned. Set to "false" to skip.
     required: false
     default: "true"
   malware_scan_severity_threshold:

@@ -86640,7 +86640,7 @@ function utils_toCommandValue(input) {
  * @returns The command properties to send with the actual annotation command
  * See IssueCommandProperties: https://github.com/actions/runner/blob/main/src/Runner.Worker/ActionCommandManager.cs#L646
  */
-function utils_toCommandProperties(annotationProperties) {
+function toCommandProperties(annotationProperties) {
     if (!Object.keys(annotationProperties).length) {
         return {};
     }
@@ -89451,7 +89451,7 @@ function core_debug(message) {
  * @param properties optional properties to add to the annotation.
  */
 function error(message, properties = {}) {
-    command_issueCommand('error', utils_toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+    command_issueCommand('error', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
 }
 /**
  * Adds a warning issue
@@ -89459,7 +89459,7 @@ function error(message, properties = {}) {
  * @param properties optional properties to add to the annotation.
  */
 function core_warning(message, properties = {}) {
-    command_issueCommand('warning', utils_toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+    command_issueCommand('warning', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
 }
 /**
  * Adds a notice issue
@@ -89467,7 +89467,7 @@ function core_warning(message, properties = {}) {
  * @param properties optional properties to add to the annotation.
  */
 function notice(message, properties = {}) {
-    issueCommand('notice', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+    command_issueCommand('notice', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
 }
 /**
  * Writes info to log with console.log.
@@ -105641,6 +105641,7 @@ const ENTROPY_SKIP_FILES = new Set([
     'Cargo.lock',
     'go.sum',
 ]);
+/** Paths the tree walk skips by default, before any caller-supplied ignore. */
 const DEFAULT_IGNORE = [
     '.git/',
     'node_modules/',
@@ -105649,6 +105650,8 @@ const DEFAULT_IGNORE = [
     'src/scanner.ts',
     'test/scanner.test.ts',
     'test/scanner-extensions.test.ts',
+    'test/incremental.test.ts',
+    'test/symlinks.test.ts',
     'test/fixtures/',
 ];
 const SCAN_RULES = [
@@ -106010,26 +106013,142 @@ function scanText(file, content, options = {}) {
         findings.push(...scanNpmrc(file, content, options.allowedRegistryHosts));
     return findings;
 }
+/** True when a '/'-normalized repository-relative path matches an ignore entry. */
 function isIgnored(relPath, ignores) {
     const normalized = relPath.split('\\').join('/');
     return ignores.some((entry) => normalized === entry || normalized.startsWith(entry) || normalized.includes(entry));
 }
+/** Maximum links followed when resolving a chained link before calling it unresolved. */
+const MAX_SYMLINK_CHAIN = 32;
+function isWithin(rootAbs, candidateAbs) {
+    const rel = (0,external_node_path_namespaceObject.relative)(rootAbs, candidateAbs);
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${external_node_path_namespaceObject.sep}`) && !(0,external_node_path_namespaceObject.isAbsolute)(rel));
+}
+/** True when `candidateAbs` is the repository root or lies inside it. */
+function isInsideRoot(rootAbs, candidateAbs) {
+    return isWithin(rootAbs, candidateAbs);
+}
+function toRepoPath(relPath) {
+    return relPath.split('\\').join('/');
+}
 /**
- * Recursively scans a directory tree for malware indicators.
- * Skips binaries, symlinks, and ignored paths. Never follows symlinks.
+ * Classifies the symbolic link at `relPath` without following its target.
+ *
+ * The raw target is resolved hop by hop against the link's directory (absolute
+ * targets are taken as-is). Every hop is checked against the repository root
+ * before it is inspected, and the real path of each hop's parent is checked
+ * too, so a directory symlink cannot smuggle resolution outside the workspace.
+ * Targets outside the root are reported as `external` and never read; missing
+ * targets are `broken`; cycles and chains longer than MAX_SYMLINK_CHAIN are
+ * `unresolved`. Returns undefined when `relPath` is not a readable symlink or
+ * escapes the root.
  */
-function scanDirectory(rootDir, options = {}) {
+function classifySymlink(rootDir, relPath) {
+    const rootAbs = (0,external_node_path_namespaceObject.resolve)(rootDir);
+    const linkAbs = (0,external_node_path_namespaceObject.resolve)(rootAbs, relPath);
+    if (!isWithin(rootAbs, linkAbs) || linkAbs === rootAbs)
+        return undefined;
+    let target;
+    try {
+        target = (0,external_node_fs_namespaceObject.readlinkSync)(linkAbs);
+    }
+    catch {
+        return undefined;
+    }
+    let rootReal;
+    try {
+        rootReal = (0,external_node_fs_namespaceObject.realpathSync)(rootAbs);
+    }
+    catch {
+        rootReal = rootAbs;
+    }
+    const base = {
+        path: toRepoPath((0,external_node_path_namespaceObject.relative)(rootAbs, linkAbs)),
+        target,
+        resolvedPath: null,
+        scope: 'internal',
+        broken: false,
+    };
+    const seen = new Set([linkAbs]);
+    // A drive-qualified or UNC target on a platform where it is not absolute
+    // (e.g. a Windows path scanned on Linux) cannot be resolved against the
+    // repository and is never followed.
+    if (!(0,external_node_path_namespaceObject.isAbsolute)(target) && (/^[A-Za-z]:[\\/]/.test(target) || target.startsWith('\\\\'))) {
+        return { ...base, scope: 'external' };
+    }
+    let current = (0,external_node_path_namespaceObject.isAbsolute)(target) ? (0,external_node_path_namespaceObject.resolve)(target) : (0,external_node_path_namespaceObject.resolve)((0,external_node_path_namespaceObject.dirname)(linkAbs), target);
+    for (let depth = 0; depth < MAX_SYMLINK_CHAIN; depth++) {
+        if (!isWithin(rootAbs, current))
+            return { ...base, scope: 'external' };
+        try {
+            if (!isWithin(rootReal, (0,external_node_fs_namespaceObject.realpathSync)((0,external_node_path_namespaceObject.dirname)(current)))) {
+                return { ...base, scope: 'external' };
+            }
+        }
+        catch {
+            // Missing parent: the lstat below reports the link as broken.
+        }
+        let stat;
+        try {
+            stat = (0,external_node_fs_namespaceObject.lstatSync)(current);
+        }
+        catch {
+            return { ...base, broken: true };
+        }
+        if (!stat.isSymbolicLink()) {
+            return { ...base, resolvedPath: toRepoPath((0,external_node_path_namespaceObject.relative)(rootAbs, current)) || '.' };
+        }
+        if (seen.has(current))
+            return { ...base, scope: 'unresolved' }; // cycle
+        seen.add(current);
+        let next;
+        try {
+            next = (0,external_node_fs_namespaceObject.readlinkSync)(current);
+        }
+        catch {
+            return { ...base, scope: 'unresolved' };
+        }
+        current = (0,external_node_path_namespaceObject.isAbsolute)(next) ? (0,external_node_path_namespaceObject.resolve)(next) : (0,external_node_path_namespaceObject.resolve)((0,external_node_path_namespaceObject.dirname)(current), next);
+    }
+    return { ...base, scope: 'unresolved' };
+}
+/** Severity of a symlink report: external targets are medium, everything else low. */
+function symlinkSeverity(report) {
+    return report.scope === 'external' ? 'medium' : 'low';
+}
+/** Human-readable description of a symlink, used in annotations and summaries. */
+function formatSymlink(report) {
+    const where = report.scope === 'external'
+        ? 'target outside the repository, not followed or scanned'
+        : report.scope === 'unresolved'
+            ? 'target could not be resolved (cyclic or too deep)'
+            : report.broken
+                ? 'broken link, target does not exist'
+                : 'target inside the repository, not followed or scanned';
+    return `${report.path}: symlink -> ${report.target} (${where})`;
+}
+/**
+ * Recursively scans a directory tree for malware indicators and reports every
+ * symbolic link. Skips binaries and ignored paths. Symlinks are never
+ * followed: they are classified by target and reported instead.
+ */
+function scanRepository(rootDir, options = {}) {
     const ignores = [...DEFAULT_IGNORE, ...(options.ignore ?? [])];
     const maxBytes = options.maxFileBytes ?? 2 * 1024 * 1024;
     const findings = [];
+    const symlinks = [];
     const walk = (dir) => {
         for (const entry of (0,external_node_fs_namespaceObject.readdirSync)(dir, { withFileTypes: true })) {
             const full = (0,external_node_path_namespaceObject.join)(dir, entry.name);
             const rel = (0,external_node_path_namespaceObject.relative)(rootDir, full);
             if (isIgnored(rel, ignores))
                 continue;
-            if (entry.isSymbolicLink())
+            if (entry.isSymbolicLink()) {
+                const report = classifySymlink(rootDir, rel);
+                if (report !== undefined)
+                    symlinks.push(report);
                 continue;
+            }
             if (entry.isDirectory()) {
                 walk(full);
                 continue;
@@ -106046,7 +106165,11 @@ function scanDirectory(rootDir, options = {}) {
         }
     };
     walk(rootDir);
-    return findings;
+    return { findings, symlinks };
+}
+/** Findings-only view of {@link scanRepository}, kept for existing callers. */
+function scanDirectory(rootDir, options = {}) {
+    return scanRepository(rootDir, options).findings;
 }
 /**
  * Parses `git log -p --unified=0` output into the lines each commit added,
@@ -106193,21 +106316,61 @@ function renderFindingsSummaryMarkdown(findings, maxRows = 50, threshold = DEFAU
     return lines.join('\n');
 }
 /**
+ * Renders the symbolic links seen by a scan as a markdown table for the Action
+ * job summary. Returns an empty string when there are none, so callers can
+ * append it unconditionally.
+ */
+function renderSymlinksSummaryMarkdown(symlinks, maxRows = 50) {
+    if (symlinks.length === 0)
+        return '';
+    const external = symlinks.filter((symlink) => symlink.scope === 'external').length;
+    const lines = [
+        '## Symbolic links',
+        '',
+        `${symlinks.length} symbolic link(s), ${external} pointing outside the repository. ` +
+            'Links are reported, never followed or scanned.',
+        '',
+        '| Path | Target | Resolves to | Scope |',
+        '| --- | --- | --- | --- |',
+    ];
+    for (const symlink of symlinks.slice(0, maxRows)) {
+        const resolved = symlink.resolvedPath ?? (symlink.scope === 'unresolved' ? '(unresolved)' : '(broken)');
+        lines.push(`| ${escapeTableCell(symlink.path)} | ${escapeTableCell(symlink.target)} | ` +
+            `${escapeTableCell(resolved)} | ${symlink.scope}${symlink.broken ? ', broken' : ''} |`);
+    }
+    if (symlinks.length > maxRows) {
+        lines.push('', `…and ${symlinks.length - maxRows} more symbolic link(s) not shown.`);
+    }
+    return lines.join('\n');
+}
+/**
  * Builds the JSON report for tooling. Each finding carries exactly file, line,
  * rule, severity, and message; snippets are left out so leaked secrets are
- * never copied into a report artifact. Findings keep scan order.
+ * never copied into a report artifact. Findings keep scan order. Symbolic
+ * links are added under `symlinks` only when present, so reports without them
+ * keep their existing shape.
  */
-function buildJsonReport(findings) {
-    return {
+function buildJsonReport(findings, symlinks = []) {
+    const report = {
         version: 1,
         total: findings.length,
         blocking: findings.filter((finding) => isBlocking(finding)).length,
         findings: findings.map(({ file, line, rule, severity, message }) => ({ file, line, rule, severity, message })),
     };
+    if (symlinks.length > 0) {
+        report.symlinks = symlinks.map(({ path, target, resolvedPath, scope, broken }) => ({
+            path,
+            target,
+            resolvedPath,
+            scope,
+            broken,
+        }));
+    }
+    return report;
 }
 /** Serializes the JSON report (pretty-printed, trailing newline). */
-function renderFindingsJson(findings) {
-    return `${JSON.stringify(buildJsonReport(findings), null, 2)}\n`;
+function renderFindingsJson(findings, symlinks = []) {
+    return `${JSON.stringify(buildJsonReport(findings, symlinks), null, 2)}\n`;
 }
 
 ;// CONCATENATED MODULE: ./src/index.ts
@@ -106310,7 +106473,8 @@ async function main() {
     }
     // --- malware protection scan ---
     if (malwareScan) {
-        const findings = scanDirectory(external_node_process_default().cwd());
+        const scan = scanRepository(external_node_process_default().cwd());
+        const findings = scan.findings;
         for (const finding of findings) {
             const line = formatFinding(finding);
             if (isBlocking(finding, scanThreshold))
@@ -106318,16 +106482,30 @@ async function main() {
             else
                 core_warning(line);
         }
+        // Symlinks are reported, never followed: a link to an external target is
+        // surfaced for review instead of being silently skipped or scanned.
+        for (const symlink of scan.symlinks) {
+            const line = formatSymlink(symlink);
+            if (symlinkSeverity(symlink) === 'medium')
+                core_warning(line);
+            else
+                notice(line);
+        }
         const blocking = findings.filter((finding) => isBlocking(finding, scanThreshold));
         const blockingLabel = blockingSeveritiesLabel(scanThreshold);
         if ((external_node_process_default()).env.GITHUB_STEP_SUMMARY) {
-            await summary_summary.addRaw(renderFindingsSummaryMarkdown(findings, 50, scanThreshold), true).write();
+            const sections = [renderFindingsSummaryMarkdown(findings, 50, scanThreshold)];
+            const symlinkSummary = renderSymlinksSummaryMarkdown(scan.symlinks);
+            if (symlinkSummary !== '')
+                sections.push(symlinkSummary);
+            await summary_summary.addRaw(sections.join('\n\n'), true).write();
         }
         if (blocking.length > 0) {
             throw new ActionError(`malware scan failed with ${blocking.length} ${blockingLabel} finding(s) ` +
                 `(malware_scan_severity_threshold=${scanThreshold}); fix them or set malware_scan=false to bypass`);
         }
-        info(`malware scan OK: ${findings.length} non-blocking finding(s) below ${scanThreshold} severity`);
+        info(`malware scan OK: ${findings.length} non-blocking finding(s) below ${scanThreshold} severity, ` +
+            `${scan.symlinks.length} symbolic link(s) reported`);
     }
     else {
         core_warning('malware_scan=false: skipping malware protection scan');

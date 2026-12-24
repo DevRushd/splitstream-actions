@@ -146,6 +146,12 @@ GITHUB_TOKEN / ORACLE_SECRET ┘                                                
    `.npmrc` registry overrides pointing at unknown hosts, and long
    high-entropy strings that look like credentials.
    High/critical findings fail the run; low/medium ones are warnings.
+   Symbolic links are not silently skipped: each one is reported with its
+   repository-relative path, its target, and whether the target stays inside
+   or points outside the repository. Links are never followed or scanned, so a
+   link to a file outside the checkout cannot pull that file into the scan.
+   CI also supports an incremental mode that scans only the files changed in a
+   pull request (see [Incremental pull-request scanning](#incremental-pull-request-scanning)).
 1. **Registry** — loads and zod-validates `.github/splitstream.yml`. Any
    malformed strkey, duplicate handle, empty repo list, or missing
    `vaultContract` fails the run loudly (`core.setFailed`, non-zero exit).
@@ -353,6 +359,65 @@ the reason, so reviewers see every waiver on the run page. A marker with no rule
 id, an unknown rule id, or a missing or too-short reason suppresses nothing and
 is itself reported as `invalid-suppression` (severity medium).
 
+### Incremental pull-request scanning
+
+Scanning the whole tree on every pull request is wasteful. The CI `Malware
+scan` job runs the scanner in incremental mode for `pull_request` events and
+scans only the files changed by the PR; pushes to `main` keep the full-tree
+scan. Run it locally with:
+
+```bash
+npm run scan:build
+npm run scan -- --incremental --base origin/main --head HEAD
+```
+
+Incremental mode diffs the merge base of `--base` and `--head` (default
+`HEAD`), which is the correct comparison for a pull request: changes that
+landed on the base branch after the branch point do not count. Behaviour:
+
+- **Added, modified, copied, and renamed** files are scanned at their current
+  path; a rename is scanned under its new path, never the old one.
+- **Deleted** files are never read, so they cannot produce findings or
+  symlink reports.
+- **Symbolic links** in the diff are reported exactly as in full-tree mode
+  (including links whose target is outside the repository) and are never
+  followed.
+- Changed paths are normalized and must stay inside the repository; a diff
+  path that is absolute, drive-qualified, or climbs out with `..` is skipped
+  and logged.
+- Every skipped path is logged with the reason (deleted, ignored, binary,
+  oversized, missing at head, or outside the repository).
+
+The diff requires the base commit and a merge base to exist locally. If either
+is missing — a shallow clone, an unfetched base branch, unrelated history, or
+a git error — the scanner logs the reason and **falls back to a full-tree
+scan** rather than silently skipping files. An empty diff is a valid
+incremental result: nothing changed, nothing is scanned. `--incremental`
+requires `--base`; `--base`/`--head` without `--incremental` is an error. The
+mode reads only Git diff metadata — never issue labels, points, or scoring.
+
+### Symlink reporting
+
+A symbolic link is never followed during traversal. Instead the scanner
+reports it with its repository-relative path, the target exactly as stored
+(relative or absolute), the resolved repository-relative path when it stays
+inside, and a scope:
+
+| Scope | Meaning | Severity |
+| --- | --- | --- |
+| `internal` | Target resolves inside the repository | low |
+| `external` | Target resolves outside the repository; not followed or scanned | medium |
+| `unresolved` | Cyclic or too deeply chained to resolve | low |
+
+Broken links are reported as `internal` with `broken: true` and
+`resolvedPath: null`. Chained links are resolved hop by hop while every hop
+stays inside the repository; a chain that leaves the repository is `external`.
+Classification also checks the real path of each target's parent, so a
+directory symlink cannot smuggle resolution outside the checkout. Symlink
+reports appear in annotations, the job summary (`## Symbolic links`), the
+JSON report (`symlinks` array, present only when links exist), and SARIF
+(`symlink` rule) in both full-tree and incremental modes.
+
 ## Action inputs & outputs
 
 See [`action.yml`](action.yml) for the full reference. Key inputs:
@@ -367,7 +432,7 @@ See [`action.yml`](action.yml) for the full reference. Key inputs:
 | `config_path` | no | Path to the registry (default `.github/splitstream.yml`). |
 | `rpc_url` | no | Soroban RPC override; defaults from `network`. |
 | `manifest_dir` | no | Manifest output dir (default `manifests`). |
-| `malware_scan` | no | Scan the checkout for malware indicators before building the manifest and fail on high/critical findings (default `true`). |
+| `malware_scan` | no | Scan the checkout for malware indicators before building the manifest and fail on high/critical findings (default `true`). Symbolic links are reported (never followed) in the log and job summary. |
 | `malware_scan_severity_threshold` | no | Lowest severity that fails the scan: `low`, `medium`, `high` (default), or `critical`. Set `medium` to make medium findings block the run instead of only warning. Invalid values fail the run. |
 | `max_fee` | no | Maximum total fee (stroops) the relay may pay for `post_cycle_root`, including a fee-bump outer fee; the run fails before signing above the cap (default `10000000` = 1 XLM). |
 | `exclude_authors` | no | Optional comma-separated list of GitHub handles whose merged PRs are excluded from issue counts and the payout denominator (e.g. maintainer cleanup PRs). |

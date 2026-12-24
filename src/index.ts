@@ -24,10 +24,13 @@ import {
 import {
   blockingSeveritiesLabel,
   formatFinding,
+  formatSymlink,
   isBlocking,
   parseSeverityThreshold,
   renderFindingsSummaryMarkdown,
-  scanDirectory,
+  renderSymlinksSummaryMarkdown,
+  scanRepository,
+  symlinkSeverity,
   type Severity,
 } from './scanner.js';
 
@@ -130,16 +133,27 @@ async function main(): Promise<void> {
 
   // --- malware protection scan ---
   if (malwareScan) {
-    const findings = scanDirectory(process.cwd());
+    const scan = scanRepository(process.cwd());
+    const findings = scan.findings;
     for (const finding of findings) {
       const line = formatFinding(finding);
       if (isBlocking(finding, scanThreshold)) core.error(line);
       else core.warning(line);
     }
+    // Symlinks are reported, never followed: a link to an external target is
+    // surfaced for review instead of being silently skipped or scanned.
+    for (const symlink of scan.symlinks) {
+      const line = formatSymlink(symlink);
+      if (symlinkSeverity(symlink) === 'medium') core.warning(line);
+      else core.notice(line);
+    }
     const blocking = findings.filter((finding) => isBlocking(finding, scanThreshold));
     const blockingLabel = blockingSeveritiesLabel(scanThreshold);
     if (process.env.GITHUB_STEP_SUMMARY) {
-      await core.summary.addRaw(renderFindingsSummaryMarkdown(findings, 50, scanThreshold), true).write();
+      const sections = [renderFindingsSummaryMarkdown(findings, 50, scanThreshold)];
+      const symlinkSummary = renderSymlinksSummaryMarkdown(scan.symlinks);
+      if (symlinkSummary !== '') sections.push(symlinkSummary);
+      await core.summary.addRaw(sections.join('\n\n'), true).write();
     }
     if (blocking.length > 0) {
       throw new ActionError(
@@ -148,7 +162,8 @@ async function main(): Promise<void> {
       );
     }
     core.info(
-      `malware scan OK: ${findings.length} non-blocking finding(s) below ${scanThreshold} severity`,
+      `malware scan OK: ${findings.length} non-blocking finding(s) below ${scanThreshold} severity, ` +
+        `${scan.symlinks.length} symbolic link(s) reported`,
     );
   } else {
     core.warning('malware_scan=false: skipping malware protection scan');

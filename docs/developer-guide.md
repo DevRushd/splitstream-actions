@@ -21,7 +21,7 @@ rustup target add wasm32v1-none   # already declared in rust-toolchain.toml
 | `npm run test:watch` | vitest in watch mode. |
 | `npm run test:integration` | `vitest run test/relay.integration.test.ts` — gated, see below. |
 | `npm run verify:manifest` | Validate `manifests/cycle-<id>.json` (version, shape) and re-derive each Merkle root; exits non-zero on missing, malformed, unsupported, or mismatched manifests. Pass a cycle id or path to check one file. |
-| `npm run scan` | Malware scan of the checkout (CI runs it on every PR); exits 1 on high/critical findings. Pass `-- --format json` to print a JSON report (`{ version, total, blocking, findings }`, each finding with `file`, `line`, `rule`, `severity`, `message`) to stdout, and/or `-- --output <path>` to write that report to a file. |
+| `npm run scan` | Malware scan of the checkout; exits 1 on high/critical findings. On pull requests CI passes `--incremental --base <PR base SHA> --head <PR head SHA>` so only changed files are scanned. Pass `-- --format json` to print a JSON report (`{ version, total, blocking, findings, symlinks? }`, each finding with `file`, `line`, `rule`, `severity`, `message`) to stdout, and/or `-- --output <path>` to write that report to a file. |
 | `npm run build` | `ncc build src/index.ts -o dist` plus the `dist/scan` and `dist/verify-manifest` CLI bundles. |
 | `npm run check` | `typecheck` + `test` + `build`. This is exactly what the Node CI job runs on every push and PR to `main`. |
 | `cargo test --workspace` | Contract unit tests, including the cross-language Merkle golden fixture. |
@@ -47,6 +47,9 @@ src/merkle.ts                  leaf XDR hashing + sorted-pair tree + proofs
 src/verify-manifest.ts         manifest verification logic + CLI runner
 src/verify-manifest-cli.ts     standalone verify:manifest entrypoint
 src/relay.ts                   Soroban RPC: cycle query, build/sign/submit/confirm
+src/scanner.ts                 malware scanner: rules, suppression markers, tree/history walk, symlink reports
+src/incremental.ts             incremental diff scanning: git diff scope, path normalisation, safe fallback
+src/scan-cli.ts                scan CLI entrypoint (full-tree or incremental, JSON/SARIF output)
 schemas/splitstream.schema.ts  the zod registry schema
 schemas/distribution-manifest.schema.json  JSON Schema for distribution manifests
 test/fixtures/manifest.validation-vectors.json  shared valid/invalid manifest fixture vectors (#104)
@@ -76,8 +79,25 @@ testnet blocks in that file are gated.
 | `--history` | Also scans every line ever added in git history (all refs), so a secret committed and later deleted is still reported, tagged with the commit that introduced it. |
 | `--history=<range>` | Limits the history scan to a `git log` revision range, e.g. `main..HEAD`. |
 | `--sarif <file>` | Writes findings as SARIF 2.1.0. Upload it with `github/codeql-action/upload-sarif` to show findings as code-scanning alerts on pull requests. |
+| `--incremental` | Scans only the files changed between `--base` and `--head` (default `HEAD`) instead of the whole tree. Requires `--base`. |
+| `--base <rev>` | Base revision for incremental mode — for a pull request, the PR base SHA. The diff uses the merge base of `--base` and `--head`. |
+| `--head <rev>` | Head revision for incremental mode (default `HEAD`). |
 
 Example: `npm run scan -- --history --sarif scan.sarif`.
+
+Incremental example: `npm run scan -- --incremental --base origin/main --head HEAD`.
+
+Incremental mode scans added, modified, renamed, and copied files at their
+current path and never reads deleted files. Paths are normalized and must stay
+inside the repository. If the base commit, head commit, or merge base is
+missing (shallow clone, unfetched branch, unrelated history), the scanner logs
+why and falls back to a full-tree scan; an empty diff is a valid no-op. The
+mode uses only git diff metadata, never issue labels or points.
+
+Symlinks are reported in both modes, never followed: each report carries the
+link path, its raw target, the resolved repository-relative path, a scope
+(`internal`, `external`, `unresolved`), and a `broken` flag. External targets
+are medium-severity warnings; they are never read or scanned.
 
 A committed `.npmrc` whose registry points at a host outside
 `registry.npmjs.org`, `registry.yarnpkg.com`, and `npm.pkg.github.com` is a

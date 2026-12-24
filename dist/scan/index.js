@@ -28134,6 +28134,283 @@ module.exports = {
 
 /***/ }),
 
+/***/ 2415:
+/***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
+
+/* harmony export */ __nccwpck_require__.d(__webpack_exports__, {
+/* harmony export */   a6: () => (/* binding */ scanRepositoryIncremental)
+/* harmony export */ });
+/* unused harmony exports parseDiffNameStatus, gitChangedFiles, normalizeRepoPath, scanChangedFiles */
+/* harmony import */ var node_child_process__WEBPACK_IMPORTED_MODULE_0__ = __nccwpck_require__(1421);
+/* harmony import */ var node_child_process__WEBPACK_IMPORTED_MODULE_0___default = /*#__PURE__*/__nccwpck_require__.n(node_child_process__WEBPACK_IMPORTED_MODULE_0__);
+/* harmony import */ var node_fs__WEBPACK_IMPORTED_MODULE_1__ = __nccwpck_require__(3024);
+/* harmony import */ var node_fs__WEBPACK_IMPORTED_MODULE_1___default = /*#__PURE__*/__nccwpck_require__.n(node_fs__WEBPACK_IMPORTED_MODULE_1__);
+/* harmony import */ var node_path__WEBPACK_IMPORTED_MODULE_2__ = __nccwpck_require__(6760);
+/* harmony import */ var node_path__WEBPACK_IMPORTED_MODULE_2___default = /*#__PURE__*/__nccwpck_require__.n(node_path__WEBPACK_IMPORTED_MODULE_2__);
+/* harmony import */ var _scanner_js__WEBPACK_IMPORTED_MODULE_3__ = __nccwpck_require__(4105);
+
+
+
+
+const STATUS_BY_LETTER = {
+    A: 'added',
+    M: 'modified',
+    D: 'deleted',
+    R: 'renamed',
+    C: 'copied',
+    T: 'type-changed',
+};
+/**
+ * Parses `git diff --name-status -z` output. Each entry is `STATUS\0path\0`,
+ * except renames and copies which carry the old path first:
+ * `R100\0old\0new\0`. Statuses outside A/M/D/R/C/T (unmerged, unknown) map to
+ * `unknown` and are skipped by the scanner rather than guessed at.
+ */
+function parseDiffNameStatus(output) {
+    const tokens = output.split('\0');
+    const files = [];
+    for (let i = 0; i < tokens.length; i++) {
+        const status = tokens[i];
+        if (status === undefined || status === '')
+            continue;
+        const kind = STATUS_BY_LETTER[(status[0] ?? '').toUpperCase()] ?? 'unknown';
+        if (kind === 'renamed' || kind === 'copied') {
+            const previousPath = tokens[++i];
+            const path = tokens[++i];
+            if (previousPath === undefined || path === undefined)
+                break;
+            files.push({ path, status: kind, previousPath });
+        }
+        else {
+            const path = tokens[++i];
+            if (path === undefined)
+                break;
+            files.push({ path, status: kind });
+        }
+    }
+    return files;
+}
+function git(repoDir, args) {
+    return (0,node_child_process__WEBPACK_IMPORTED_MODULE_0__.execFileSync)('git', ['-C', repoDir, '--no-pager', ...args], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        maxBuffer: 64 * 1024 * 1024,
+    });
+}
+function resolveRevision(repoDir, revision) {
+    try {
+        const sha = (0,node_child_process__WEBPACK_IMPORTED_MODULE_0__.execFileSync)('git', ['-C', repoDir, 'rev-parse', '--verify', '--quiet', '--end-of-options', `${revision}^{commit}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        return sha === '' ? undefined : sha;
+    }
+    catch {
+        return undefined;
+    }
+}
+/**
+ * Collects the changed files for a base/head pair using the merge base, which
+ * is the right comparison for a pull request: changes that landed on the base
+ * branch after the branch point do not count as PR changes. Every failure mode
+ * (missing base or head, shallow clone with no merge base, git error) is
+ * reported as `ok: false` with a reason so the caller can fall back.
+ */
+function gitChangedFiles(repoDir, base, head = 'HEAD') {
+    const baseSha = resolveRevision(repoDir, base);
+    if (baseSha === undefined) {
+        return {
+            ok: false,
+            reason: `base revision "${base}" is not available in this checkout (shallow clone or missing fetch)`,
+            files: [],
+        };
+    }
+    const headSha = resolveRevision(repoDir, head);
+    if (headSha === undefined) {
+        return {
+            ok: false,
+            reason: `head revision "${head}" is not available in this checkout (shallow clone or missing fetch)`,
+            files: [],
+        };
+    }
+    let mergeBase;
+    try {
+        mergeBase = git(repoDir, ['merge-base', baseSha, headSha]).trim();
+    }
+    catch {
+        return {
+            ok: false,
+            reason: `no merge base between "${base}" and "${head}" (shallow clone or unrelated history)`,
+            files: [],
+        };
+    }
+    if (mergeBase === '') {
+        return { ok: false, reason: `no merge base between "${base}" and "${head}"`, files: [] };
+    }
+    try {
+        const output = git(repoDir, [
+            'diff',
+            '--name-status',
+            '-z',
+            '--find-renames',
+            '--find-copies',
+            mergeBase,
+            headSha,
+            '--',
+        ]);
+        return { ok: true, files: parseDiffNameStatus(output) };
+    }
+    catch (error) {
+        return { ok: false, reason: `git diff failed: ${error.message}`, files: [] };
+    }
+}
+/**
+ * Normalizes a diff path to a repository-relative, '/'-separated path.
+ * Returns undefined for absolute paths, drive-qualified paths, and paths that
+ * climb out of the repository (`..`), so a hostile diff cannot redirect the
+ * scan outside the workspace.
+ */
+function normalizeRepoPath(path) {
+    const posix = path.split('\\').join('/');
+    if (posix === '' || (0,node_path__WEBPACK_IMPORTED_MODULE_2__.isAbsolute)(posix) || /^[A-Za-z]:\//.test(posix))
+        return undefined;
+    const segments = [];
+    for (const segment of posix.split('/')) {
+        if (segment === '' || segment === '.')
+            continue;
+        if (segment === '..') {
+            if (segments.length === 0)
+                return undefined;
+            segments.pop();
+            continue;
+        }
+        segments.push(segment);
+    }
+    return segments.length === 0 ? undefined : segments.join('/');
+}
+/**
+ * Scans the changed files that still exist at head. Deleted files, ignored
+ * paths, paths escaping the repository, missing paths, oversized files, and
+ * binaries are skipped with a recorded reason. Symlinks are classified and
+ * reported, never followed, so a link to an external target cannot make the
+ * scan read outside the repository.
+ */
+function scanChangedFiles(repoDir, changed, options = {}) {
+    const rootAbs = (0,node_path__WEBPACK_IMPORTED_MODULE_2__.resolve)(repoDir);
+    let rootReal;
+    try {
+        rootReal = (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.realpathSync)(rootAbs);
+    }
+    catch {
+        rootReal = rootAbs;
+    }
+    const ignores = [..._scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .DEFAULT_IGNORE */ .pA, ...(options.ignore ?? [])];
+    const maxBytes = options.maxFileBytes ?? 2 * 1024 * 1024;
+    const findings = [];
+    const symlinks = [];
+    const skipped = [];
+    for (const file of changed) {
+        const skip = (reason) => {
+            skipped.push({ path: file.path, status: file.status, reason });
+        };
+        if (file.status === 'deleted') {
+            skip('deleted in the diff');
+            continue;
+        }
+        if (file.status === 'unknown') {
+            skip('unsupported diff status');
+            continue;
+        }
+        const path = normalizeRepoPath(file.path);
+        if (path === undefined) {
+            skip('path escapes the repository');
+            continue;
+        }
+        if ((0,_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .isIgnored */ .pi)(path, ignores)) {
+            skip('ignored path');
+            continue;
+        }
+        const abs = (0,node_path__WEBPACK_IMPORTED_MODULE_2__.resolve)(rootAbs, path);
+        const rel = (0,node_path__WEBPACK_IMPORTED_MODULE_2__.relative)(rootAbs, abs);
+        if (rel === '' || rel === '..' || rel.startsWith(`..${node_path__WEBPACK_IMPORTED_MODULE_2__.sep}`) || (0,node_path__WEBPACK_IMPORTED_MODULE_2__.isAbsolute)(rel)) {
+            skip('path escapes the repository');
+            continue;
+        }
+        // A changed path can sit under a directory symlink (e.g. `vendor -> /etc`).
+        // Check the real path of its parent before any stat/read follows it.
+        try {
+            if (!(0,_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .isInsideRoot */ .Xj)(rootReal, (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.realpathSync)((0,node_path__WEBPACK_IMPORTED_MODULE_2__.dirname)(abs)))) {
+                skip('path escapes the repository');
+                continue;
+            }
+        }
+        catch {
+            // Missing parent: reported as not present at head below.
+        }
+        let stat;
+        try {
+            stat = (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.lstatSync)(abs);
+        }
+        catch {
+            skip('not present at head');
+            continue;
+        }
+        if (stat.isSymbolicLink()) {
+            const report = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .classifySymlink */ .CP)(rootAbs, path);
+            if (report === undefined)
+                skip('symlink could not be inspected');
+            else
+                symlinks.push(report);
+            continue;
+        }
+        if (!stat.isFile()) {
+            skip('not a regular file');
+            continue;
+        }
+        if (stat.size > maxBytes) {
+            skip(`larger than ${maxBytes} bytes`);
+            continue;
+        }
+        const content = (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.readFileSync)(abs, 'utf8');
+        if (content.includes('\u0000')) {
+            skip('binary file');
+            continue;
+        }
+        findings.push(...(0,_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .scanText */ .Ff)(path, content, options));
+    }
+    return { findings, symlinks, skipped };
+}
+/**
+ * Incremental mode entry point: scan only the files changed between `base` and
+ * `head`. When the diff is unavailable the scan widens to the full tree and
+ * says why, because a narrower scan that silently misses files is worse than a
+ * slower complete one.
+ */
+function scanRepositoryIncremental(repoDir, options) {
+    const head = options.head ?? 'HEAD';
+    const diff = gitChangedFiles(repoDir, options.base, head);
+    if (!diff.ok) {
+        const full = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_3__/* .scanRepository */ .Gw)(repoDir, options);
+        return {
+            mode: 'full',
+            base: options.base,
+            head,
+            changed: [],
+            findings: full.findings,
+            symlinks: full.symlinks,
+            skipped: [],
+            fallbackReason: diff.reason ?? 'git diff unavailable',
+        };
+    }
+    return {
+        mode: 'incremental',
+        base: options.base,
+        head,
+        changed: diff.files,
+        ...scanChangedFiles(repoDir, diff.files, options),
+    };
+}
+
+
+/***/ }),
+
 /***/ 866:
 /***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
 
@@ -28141,7 +28418,7 @@ module.exports = {
 /* harmony export */   z: () => (/* binding */ toSarif)
 /* harmony export */ });
 /* unused harmony export sarifLevel */
-/* harmony import */ var _scanner_js__WEBPACK_IMPORTED_MODULE_0__ = __nccwpck_require__(5813);
+/* harmony import */ var _scanner_js__WEBPACK_IMPORTED_MODULE_0__ = __nccwpck_require__(4105);
 
 /**
  * SARIF 2.1.0 exporter for scanner findings, so GitHub code scanning
@@ -28154,6 +28431,11 @@ const EXTRA_RULES = [
     { id: 'high-entropy-string', message: 'High-entropy string may be a hardcoded credential', severity: 'medium' },
     { id: 'scan-limit', message: 'Line exceeded the scan length bound', severity: 'low' },
     { id: 'scan-timeout', message: 'File exceeded the scan time budget', severity: 'low' },
+    {
+        id: 'symlink',
+        message: 'Symbolic link reported; its target is never followed or scanned',
+        severity: 'medium',
+    },
 ];
 function sarifLevel(severity) {
     if (severity === 'high' || severity === 'critical')
@@ -28169,7 +28451,7 @@ const SECURITY_SEVERITY = {
     medium: '5.0',
     low: '2.0',
 };
-function toSarif(findings, toolVersion = '0.1.0') {
+function toSarif(findings, toolVersion = '0.1.0', symlinks = []) {
     const ruleDefs = [
         ..._scanner_js__WEBPACK_IMPORTED_MODULE_0__/* .SCAN_RULES */ .wF.map((r) => ({ id: r.id, message: r.message, severity: r.severity })),
         ...EXTRA_RULES,
@@ -28182,6 +28464,23 @@ function toSarif(findings, toolVersion = '0.1.0') {
         }
     }
     const ruleIndex = new Map(ruleDefs.map((r, i) => [r.id, i]));
+    const symlinkResults = symlinks.map((symlink) => ({
+        ruleId: 'symlink',
+        ruleIndex: ruleIndex.get('symlink'),
+        level: sarifLevel((0,_scanner_js__WEBPACK_IMPORTED_MODULE_0__/* .symlinkSeverity */ .r)(symlink)),
+        message: { text: (0,_scanner_js__WEBPACK_IMPORTED_MODULE_0__/* .formatSymlink */ .xG)(symlink) },
+        locations: [
+            {
+                physicalLocation: {
+                    artifactLocation: { uri: symlink.path, uriBaseId: '%SRCROOT%' },
+                    region: { startLine: 1 },
+                },
+            },
+        ],
+        partialFingerprints: {
+            primaryLocationLineHash: `symlink:${symlink.path}:${symlink.target}`,
+        },
+    }));
     return {
         $schema: SARIF_SCHEMA,
         version: '2.1.0',
@@ -28200,24 +28499,27 @@ function toSarif(findings, toolVersion = '0.1.0') {
                         })),
                     },
                 },
-                results: findings.map((f) => ({
-                    ruleId: f.rule,
-                    ruleIndex: ruleIndex.get(f.rule),
-                    level: sarifLevel(f.severity),
-                    message: { text: f.commit ? `${f.message} (introduced in commit ${f.commit})` : f.message },
-                    locations: [
-                        {
-                            physicalLocation: {
-                                artifactLocation: { uri: f.file, uriBaseId: '%SRCROOT%' },
-                                region: { startLine: Math.max(1, f.line) },
+                results: [
+                    ...findings.map((f) => ({
+                        ruleId: f.rule,
+                        ruleIndex: ruleIndex.get(f.rule),
+                        level: sarifLevel(f.severity),
+                        message: { text: f.commit ? `${f.message} (introduced in commit ${f.commit})` : f.message },
+                        locations: [
+                            {
+                                physicalLocation: {
+                                    artifactLocation: { uri: f.file, uriBaseId: '%SRCROOT%' },
+                                    region: { startLine: Math.max(1, f.line) },
+                                },
                             },
+                        ],
+                        partialFingerprints: {
+                            primaryLocationLineHash: `${f.rule}:${f.file}:${f.commit ?? ''}:${f.snippet}`,
                         },
-                    ],
-                    partialFingerprints: {
-                        primaryLocationLineHash: `${f.rule}:${f.file}:${f.commit ?? ''}:${f.snippet}`,
-                    },
-                    ...(f.commit ? { properties: { commit: f.commit } } : {}),
-                })),
+                        ...(f.commit ? { properties: { commit: f.commit } } : {}),
+                    })),
+                    ...symlinkResults,
+                ],
             },
         ],
     };
@@ -28234,9 +28536,11 @@ function toSarif(findings, toolVersion = '0.1.0') {
 /* harmony export */ });
 /**
  * Parses the scan CLI arguments: an optional root directory (default `cwd`),
- * `--history[=<range>]`, `--sarif <file>`, `--format text|json` and
- * `--output <path>` (each value flag also as `--flag=value`). Unknown flags,
- * unsupported formats, missing values and a second root are errors.
+ * `--history[=<range>]`, `--sarif <file>`, `--format text|json`,
+ * `--output <path>`, `--incremental`, `--base <rev>` and `--head <rev>` (each
+ * value flag also as `--flag=value`). Unknown flags, unsupported formats,
+ * missing values, a second root, and `--base`/`--head` without `--incremental`
+ * are errors.
  */
 function parseScanArgs(argv, cwd) {
     const args = { root: cwd, history: false };
@@ -28257,6 +28561,21 @@ function parseScanArgs(argv, cwd) {
         }
         else if (arg.startsWith('--sarif='))
             args.sarif = arg.slice('--sarif='.length);
+        else if (arg === '--incremental')
+            args.incremental = true;
+        else if (arg === '--base' ||
+            arg.startsWith('--base=') ||
+            arg === '--head' ||
+            arg.startsWith('--head=')) {
+            const [flag, inline] = arg.split(/=(.*)/s, 2);
+            const value = inline ?? argv[++i];
+            if (value === undefined || value === '')
+                throw new Error(`${flag} requires a value`);
+            if (flag === '--base')
+                args.base = value;
+            else
+                args.head = value;
+        }
         else if (arg === '--format' || arg.startsWith('--format=') || arg === '--output' || arg.startsWith('--output=')) {
             const [flag, inline] = arg.split(/=(.*)/s, 2);
             const value = inline ?? argv[++i];
@@ -28281,6 +28600,12 @@ function parseScanArgs(argv, cwd) {
         else
             throw new Error(`unexpected argument ${arg}`);
     }
+    if (args.incremental !== true && (args.base !== undefined || args.head !== undefined)) {
+        throw new Error('--base and --head require --incremental');
+    }
+    if (args.incremental === true && args.base === undefined) {
+        throw new Error('--incremental requires --base <rev>');
+    }
     return args;
 }
 
@@ -28296,9 +28621,11 @@ __nccwpck_require__.a(module, async (__webpack_handle_async_dependencies__, __we
 /* harmony import */ var node_fs__WEBPACK_IMPORTED_MODULE_1___default = /*#__PURE__*/__nccwpck_require__.n(node_fs__WEBPACK_IMPORTED_MODULE_1__);
 /* harmony import */ var node_process__WEBPACK_IMPORTED_MODULE_2__ = __nccwpck_require__(1708);
 /* harmony import */ var node_process__WEBPACK_IMPORTED_MODULE_2___default = /*#__PURE__*/__nccwpck_require__.n(node_process__WEBPACK_IMPORTED_MODULE_2__);
-/* harmony import */ var _scan_args_js__WEBPACK_IMPORTED_MODULE_5__ = __nccwpck_require__(542);
-/* harmony import */ var _sarif_js__WEBPACK_IMPORTED_MODULE_3__ = __nccwpck_require__(866);
-/* harmony import */ var _scanner_js__WEBPACK_IMPORTED_MODULE_4__ = __nccwpck_require__(5813);
+/* harmony import */ var _incremental_js__WEBPACK_IMPORTED_MODULE_3__ = __nccwpck_require__(2415);
+/* harmony import */ var _scan_args_js__WEBPACK_IMPORTED_MODULE_6__ = __nccwpck_require__(542);
+/* harmony import */ var _sarif_js__WEBPACK_IMPORTED_MODULE_4__ = __nccwpck_require__(866);
+/* harmony import */ var _scanner_js__WEBPACK_IMPORTED_MODULE_5__ = __nccwpck_require__(4105);
+
 
 
 
@@ -28308,63 +28635,108 @@ __nccwpck_require__.a(module, async (__webpack_handle_async_dependencies__, __we
 /**
  * Standalone runner for the malware scanner.
  *
- *   npm run scan -- [root] [--history[=<range>]] [--sarif <file>] [--format text|json] [--output <path>]
+ *   npm run scan -- [root] [--history[=<range>]] [--sarif <file>] [--format text|json]
+ *                   [--output <path>] [--incremental --base <rev> [--head <rev>]]
  *
- * CI runs it on every pull request (`npm run scan`). `--history` also scans
- * every line ever added in git history (default: all refs), so a secret that
- * was later deleted is still reported. `--sarif <file>` writes the findings
- * as SARIF 2.1.0 for GitHub code scanning. `--format json` prints a JSON
- * report ({ version, total, blocking, findings[] }, each finding with file,
- * line, rule, severity, message) to stdout instead of annotations; status
- * lines then go to stderr. `--output <path>` also writes the JSON report to
- * <path> (any format). Exits 1 when any high or critical finding is present;
- * low/medium findings are annotations only. When running in GitHub Actions, a
- * markdown table of findings is also written to the job summary
- * (`core.summary`) so reviewers see them on the run page.
+ * Full-tree mode (the default) scans the working tree. `--incremental` scans
+ * only files changed between `--base` and `--head` (default `HEAD`), which is
+ * what the pull-request CI job uses; deleted files are skipped, renamed and
+ * copied files are scanned at their new path. If the diff cannot be taken
+ * (missing revision, shallow clone, no merge base), the scan falls back to the
+ * full tree and says why. Symbolic links are reported in both modes and are
+ * never followed. `--history` also scans every line ever added in git history
+ * (default: all refs), so a secret that was later deleted is still reported.
+ * `--sarif <file>` writes findings as SARIF 2.1.0 for GitHub code scanning.
+ * `--format json` prints a JSON report ({ version, total, blocking, findings[],
+ * symlinks[] }, each finding with file, line, rule, severity, message) to
+ * stdout instead of annotations; `symlinks` is present only when links were
+ * found. Status lines then go to stderr. `--output <path>` also writes the
+ * JSON report to <path> (any format). Exits 1 when any high or critical
+ * finding is present; low/medium findings and symlink reports are annotations
+ * only. When running in GitHub Actions, markdown tables of findings and
+ * symlinks are also written to the job summary (`core.summary`).
  */
 let args;
 try {
-    args = (0,_scan_args_js__WEBPACK_IMPORTED_MODULE_5__/* .parseScanArgs */ .m)(node_process__WEBPACK_IMPORTED_MODULE_2___default().argv.slice(2), node_process__WEBPACK_IMPORTED_MODULE_2___default().cwd());
+    args = (0,_scan_args_js__WEBPACK_IMPORTED_MODULE_6__/* .parseScanArgs */ .m)(node_process__WEBPACK_IMPORTED_MODULE_2___default().argv.slice(2), node_process__WEBPACK_IMPORTED_MODULE_2___default().cwd());
 }
 catch (error) {
     console.error(`scan: ${error.message}`);
-    console.error('usage: scan [root] [--history[=<range>]] [--sarif <file>] [--format text|json] [--output <path>]');
+    console.error('usage: scan [root] [--history[=<range>]] [--sarif <file>] [--format text|json] ' +
+        '[--output <path>] [--incremental --base <rev> [--head <rev>]]');
     node_process__WEBPACK_IMPORTED_MODULE_2___default().exit(2);
 }
-const findings = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .scanDirectory */ .vc)(args.root);
-if (args.history) {
-    findings.push(...(0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .scanGitHistory */ .qW)(args.root, args.range ? { range: args.range } : {}));
-}
-const blocking = findings.filter((finding) => (0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .isBlocking */ .Us)(finding));
 const json = args.format === 'json';
 // In JSON mode stdout carries only the report; status lines go to stderr.
 const status = json ? console.error : console.log;
+const findings = [];
+let symlinks = [];
+let scope = args.root;
+if (args.incremental === true) {
+    const head = args.head ?? 'HEAD';
+    const base = args.base;
+    const incremental = (0,_incremental_js__WEBPACK_IMPORTED_MODULE_3__/* .scanRepositoryIncremental */ .a6)(args.root, { base, head });
+    findings.push(...incremental.findings);
+    symlinks = incremental.symlinks;
+    for (const skipped of incremental.skipped) {
+        status(`scan: skipped ${skipped.path} (${skipped.status}): ${skipped.reason}`);
+    }
+    if (incremental.mode === 'full') {
+        console.error(`scan: incremental diff unavailable (${incremental.fallbackReason}); ` +
+            'falling back to a full-tree scan');
+        scope = `${args.root} (full tree, incremental fallback)`;
+    }
+    else {
+        scope = `${args.root} (incremental: ${incremental.changed.length} changed file(s) from ${base}..${head})`;
+        if (incremental.changed.length === 0) {
+            status(`scan: no files changed between ${base} and ${head}; nothing to scan`);
+        }
+    }
+}
+else {
+    const result = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_5__/* .scanRepository */ .Gw)(args.root);
+    findings.push(...result.findings);
+    symlinks = result.symlinks;
+}
+if (args.history) {
+    findings.push(...(0,_scanner_js__WEBPACK_IMPORTED_MODULE_5__/* .scanGitHistory */ .qW)(args.root, args.range ? { range: args.range } : {}));
+    scope += ' + git history';
+}
+const blocking = findings.filter((finding) => (0,_scanner_js__WEBPACK_IMPORTED_MODULE_5__/* .isBlocking */ .Us)(finding));
 if (json) {
-    node_process__WEBPACK_IMPORTED_MODULE_2___default().stdout.write((0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .renderFindingsJson */ .lg)(findings));
+    node_process__WEBPACK_IMPORTED_MODULE_2___default().stdout.write((0,_scanner_js__WEBPACK_IMPORTED_MODULE_5__/* .renderFindingsJson */ .lg)(findings, symlinks));
 }
 else {
     for (const finding of findings) {
-        const level = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .isBlocking */ .Us)(finding) ? 'error' : 'warning';
-        console.log(`::${level} file=${finding.file},line=${finding.line},title=${finding.rule}::${(0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .formatFinding */ .tf)(finding)}`);
+        const level = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_5__/* .isBlocking */ .Us)(finding) ? 'error' : 'warning';
+        console.log(`::${level} file=${finding.file},line=${finding.line},title=${finding.rule}::${(0,_scanner_js__WEBPACK_IMPORTED_MODULE_5__/* .formatFinding */ .tf)(finding)}`);
+    }
+    for (const symlink of symlinks) {
+        const level = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_5__/* .symlinkSeverity */ .r)(symlink) === 'medium' ? 'warning' : 'notice';
+        console.log(`::${level} file=${symlink.path},title=symlink::${(0,_scanner_js__WEBPACK_IMPORTED_MODULE_5__/* .formatSymlink */ .xG)(symlink)}`);
     }
 }
 if (args.output !== undefined) {
-    (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.writeFileSync)(args.output, (0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .renderFindingsJson */ .lg)(findings));
+    (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.writeFileSync)(args.output, (0,_scanner_js__WEBPACK_IMPORTED_MODULE_5__/* .renderFindingsJson */ .lg)(findings, symlinks));
 }
 if (args.sarif) {
-    (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.writeFileSync)(args.sarif, `${JSON.stringify((0,_sarif_js__WEBPACK_IMPORTED_MODULE_3__/* .toSarif */ .z)(findings), null, 2)}\n`);
+    (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.writeFileSync)(args.sarif, `${JSON.stringify((0,_sarif_js__WEBPACK_IMPORTED_MODULE_4__/* .toSarif */ .z)(findings, undefined, symlinks), null, 2)}\n`);
     status(`wrote SARIF to ${args.sarif}`);
 }
 if ((node_process__WEBPACK_IMPORTED_MODULE_2___default().env).GITHUB_STEP_SUMMARY) {
-    await _actions_core__WEBPACK_IMPORTED_MODULE_0__/* .summary */ .z.addRaw((0,_scanner_js__WEBPACK_IMPORTED_MODULE_4__/* .renderFindingsSummaryMarkdown */ .uY)(findings), true).write();
+    const sections = [(0,_scanner_js__WEBPACK_IMPORTED_MODULE_5__/* .renderFindingsSummaryMarkdown */ .uY)(findings)];
+    const symlinkSummary = (0,_scanner_js__WEBPACK_IMPORTED_MODULE_5__/* .renderSymlinksSummaryMarkdown */ .YG)(symlinks);
+    if (symlinkSummary !== '')
+        sections.push(symlinkSummary);
+    await _actions_core__WEBPACK_IMPORTED_MODULE_0__/* .summary */ .z.addRaw(sections.join('\n\n'), true).write();
 }
-const scope = args.history ? `${args.root} (working tree + git history)` : args.root;
 if (blocking.length > 0) {
     console.error(`malware scan failed: ${blocking.length} high/critical finding(s) in ${scope}`);
     (node_process__WEBPACK_IMPORTED_MODULE_2___default().exitCode) = 1;
 }
 else {
-    status(`malware scan OK: ${findings.length} low/medium finding(s) in ${scope}`);
+    status(`malware scan OK: ${findings.length} low/medium finding(s), ` +
+        `${symlinks.length} symbolic link(s) in ${scope}`);
 }
 
 __webpack_async_result__();
@@ -28372,30 +28744,33 @@ __webpack_async_result__();
 
 /***/ }),
 
-/***/ 5813:
+/***/ 4105:
 /***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
 
-
-// EXPORTS
-__nccwpck_require__.d(__webpack_exports__, {
-  wF: () => (/* binding */ SCAN_RULES),
-  tf: () => (/* binding */ formatFinding),
-  Us: () => (/* binding */ isBlocking),
-  lg: () => (/* binding */ renderFindingsJson),
-  uY: () => (/* binding */ renderFindingsSummaryMarkdown),
-  vc: () => (/* binding */ scanDirectory),
-  qW: () => (/* binding */ scanGitHistory)
-});
-
-// UNUSED EXPORTS: DEFAULT_ALLOWED_REGISTRY_HOSTS, DEFAULT_SEVERITY_THRESHOLD, MIN_SUPPRESSION_REASON_LENGTH, SEVERITIES, blockingSeveritiesLabel, buildJsonReport, findHighEntropyToken, parseGitLogPatch, parseSeverityThreshold, scanNpmrc, scanText, shannonEntropy
-
-;// CONCATENATED MODULE: external "node:child_process"
-const external_node_child_process_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:child_process");
-// EXTERNAL MODULE: external "node:fs"
-var external_node_fs_ = __nccwpck_require__(3024);
-;// CONCATENATED MODULE: external "node:path"
-const external_node_path_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:path");
-;// CONCATENATED MODULE: ./src/scanner.ts
+/* harmony export */ __nccwpck_require__.d(__webpack_exports__, {
+/* harmony export */   CP: () => (/* binding */ classifySymlink),
+/* harmony export */   Ff: () => (/* binding */ scanText),
+/* harmony export */   Gw: () => (/* binding */ scanRepository),
+/* harmony export */   Us: () => (/* binding */ isBlocking),
+/* harmony export */   Xj: () => (/* binding */ isInsideRoot),
+/* harmony export */   YG: () => (/* binding */ renderSymlinksSummaryMarkdown),
+/* harmony export */   lg: () => (/* binding */ renderFindingsJson),
+/* harmony export */   pA: () => (/* binding */ DEFAULT_IGNORE),
+/* harmony export */   pi: () => (/* binding */ isIgnored),
+/* harmony export */   qW: () => (/* binding */ scanGitHistory),
+/* harmony export */   r: () => (/* binding */ symlinkSeverity),
+/* harmony export */   tf: () => (/* binding */ formatFinding),
+/* harmony export */   uY: () => (/* binding */ renderFindingsSummaryMarkdown),
+/* harmony export */   wF: () => (/* binding */ SCAN_RULES),
+/* harmony export */   xG: () => (/* binding */ formatSymlink)
+/* harmony export */ });
+/* unused harmony exports DEFAULT_ALLOWED_REGISTRY_HOSTS, shannonEntropy, findHighEntropyToken, scanNpmrc, MIN_SUPPRESSION_REASON_LENGTH, MAX_SYMLINK_CHAIN, scanDirectory, parseGitLogPatch, SEVERITIES, DEFAULT_SEVERITY_THRESHOLD, parseSeverityThreshold, blockingSeveritiesLabel, buildJsonReport */
+/* harmony import */ var node_child_process__WEBPACK_IMPORTED_MODULE_0__ = __nccwpck_require__(1421);
+/* harmony import */ var node_child_process__WEBPACK_IMPORTED_MODULE_0___default = /*#__PURE__*/__nccwpck_require__.n(node_child_process__WEBPACK_IMPORTED_MODULE_0__);
+/* harmony import */ var node_fs__WEBPACK_IMPORTED_MODULE_1__ = __nccwpck_require__(3024);
+/* harmony import */ var node_fs__WEBPACK_IMPORTED_MODULE_1___default = /*#__PURE__*/__nccwpck_require__.n(node_fs__WEBPACK_IMPORTED_MODULE_1__);
+/* harmony import */ var node_path__WEBPACK_IMPORTED_MODULE_2__ = __nccwpck_require__(6760);
+/* harmony import */ var node_path__WEBPACK_IMPORTED_MODULE_2___default = /*#__PURE__*/__nccwpck_require__.n(node_path__WEBPACK_IMPORTED_MODULE_2__);
 
 
 
@@ -28417,6 +28792,7 @@ const ENTROPY_SKIP_FILES = new Set([
     'Cargo.lock',
     'go.sum',
 ]);
+/** Paths the tree walk skips by default, before any caller-supplied ignore. */
 const DEFAULT_IGNORE = [
     '.git/',
     'node_modules/',
@@ -28425,6 +28801,8 @@ const DEFAULT_IGNORE = [
     'src/scanner.ts',
     'test/scanner.test.ts',
     'test/scanner-extensions.test.ts',
+    'test/incremental.test.ts',
+    'test/symlinks.test.ts',
     'test/fixtures/',
 ];
 const SCAN_RULES = [
@@ -28617,7 +28995,7 @@ function scanNpmrc(file, content, allowedHosts = DEFAULT_ALLOWED_REGISTRY_HOSTS)
     return findings;
 }
 function isNpmrc(file) {
-    return (0,external_node_path_namespaceObject.basename)(file) === '.npmrc';
+    return (0,node_path__WEBPACK_IMPORTED_MODULE_2__.basename)(file) === '.npmrc';
 }
 function snippetOf(line) {
     const trimmed = line.trim();
@@ -28684,7 +29062,7 @@ function scanText(file, content, options = {}) {
     const maxScanMs = options.maxScanMsPerFile ?? 1_000;
     const now = options.now ?? Date.now;
     const deadline = now() + maxScanMs;
-    const checkEntropy = (options.entropy ?? true) && !ENTROPY_SKIP_FILES.has((0,external_node_path_namespaceObject.basename)(file));
+    const checkEntropy = (options.entropy ?? true) && !ENTROPY_SKIP_FILES.has((0,node_path__WEBPACK_IMPORTED_MODULE_2__.basename)(file));
     const findings = [];
     const lines = content.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
@@ -28786,43 +29164,163 @@ function scanText(file, content, options = {}) {
         findings.push(...scanNpmrc(file, content, options.allowedRegistryHosts));
     return findings;
 }
+/** True when a '/'-normalized repository-relative path matches an ignore entry. */
 function isIgnored(relPath, ignores) {
     const normalized = relPath.split('\\').join('/');
     return ignores.some((entry) => normalized === entry || normalized.startsWith(entry) || normalized.includes(entry));
 }
+/** Maximum links followed when resolving a chained link before calling it unresolved. */
+const MAX_SYMLINK_CHAIN = 32;
+function isWithin(rootAbs, candidateAbs) {
+    const rel = (0,node_path__WEBPACK_IMPORTED_MODULE_2__.relative)(rootAbs, candidateAbs);
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${node_path__WEBPACK_IMPORTED_MODULE_2__.sep}`) && !(0,node_path__WEBPACK_IMPORTED_MODULE_2__.isAbsolute)(rel));
+}
+/** True when `candidateAbs` is the repository root or lies inside it. */
+function isInsideRoot(rootAbs, candidateAbs) {
+    return isWithin(rootAbs, candidateAbs);
+}
+function toRepoPath(relPath) {
+    return relPath.split('\\').join('/');
+}
 /**
- * Recursively scans a directory tree for malware indicators.
- * Skips binaries, symlinks, and ignored paths. Never follows symlinks.
+ * Classifies the symbolic link at `relPath` without following its target.
+ *
+ * The raw target is resolved hop by hop against the link's directory (absolute
+ * targets are taken as-is). Every hop is checked against the repository root
+ * before it is inspected, and the real path of each hop's parent is checked
+ * too, so a directory symlink cannot smuggle resolution outside the workspace.
+ * Targets outside the root are reported as `external` and never read; missing
+ * targets are `broken`; cycles and chains longer than MAX_SYMLINK_CHAIN are
+ * `unresolved`. Returns undefined when `relPath` is not a readable symlink or
+ * escapes the root.
  */
-function scanDirectory(rootDir, options = {}) {
+function classifySymlink(rootDir, relPath) {
+    const rootAbs = (0,node_path__WEBPACK_IMPORTED_MODULE_2__.resolve)(rootDir);
+    const linkAbs = (0,node_path__WEBPACK_IMPORTED_MODULE_2__.resolve)(rootAbs, relPath);
+    if (!isWithin(rootAbs, linkAbs) || linkAbs === rootAbs)
+        return undefined;
+    let target;
+    try {
+        target = (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.readlinkSync)(linkAbs);
+    }
+    catch {
+        return undefined;
+    }
+    let rootReal;
+    try {
+        rootReal = (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.realpathSync)(rootAbs);
+    }
+    catch {
+        rootReal = rootAbs;
+    }
+    const base = {
+        path: toRepoPath((0,node_path__WEBPACK_IMPORTED_MODULE_2__.relative)(rootAbs, linkAbs)),
+        target,
+        resolvedPath: null,
+        scope: 'internal',
+        broken: false,
+    };
+    const seen = new Set([linkAbs]);
+    // A drive-qualified or UNC target on a platform where it is not absolute
+    // (e.g. a Windows path scanned on Linux) cannot be resolved against the
+    // repository and is never followed.
+    if (!(0,node_path__WEBPACK_IMPORTED_MODULE_2__.isAbsolute)(target) && (/^[A-Za-z]:[\\/]/.test(target) || target.startsWith('\\\\'))) {
+        return { ...base, scope: 'external' };
+    }
+    let current = (0,node_path__WEBPACK_IMPORTED_MODULE_2__.isAbsolute)(target) ? (0,node_path__WEBPACK_IMPORTED_MODULE_2__.resolve)(target) : (0,node_path__WEBPACK_IMPORTED_MODULE_2__.resolve)((0,node_path__WEBPACK_IMPORTED_MODULE_2__.dirname)(linkAbs), target);
+    for (let depth = 0; depth < MAX_SYMLINK_CHAIN; depth++) {
+        if (!isWithin(rootAbs, current))
+            return { ...base, scope: 'external' };
+        try {
+            if (!isWithin(rootReal, (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.realpathSync)((0,node_path__WEBPACK_IMPORTED_MODULE_2__.dirname)(current)))) {
+                return { ...base, scope: 'external' };
+            }
+        }
+        catch {
+            // Missing parent: the lstat below reports the link as broken.
+        }
+        let stat;
+        try {
+            stat = (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.lstatSync)(current);
+        }
+        catch {
+            return { ...base, broken: true };
+        }
+        if (!stat.isSymbolicLink()) {
+            return { ...base, resolvedPath: toRepoPath((0,node_path__WEBPACK_IMPORTED_MODULE_2__.relative)(rootAbs, current)) || '.' };
+        }
+        if (seen.has(current))
+            return { ...base, scope: 'unresolved' }; // cycle
+        seen.add(current);
+        let next;
+        try {
+            next = (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.readlinkSync)(current);
+        }
+        catch {
+            return { ...base, scope: 'unresolved' };
+        }
+        current = (0,node_path__WEBPACK_IMPORTED_MODULE_2__.isAbsolute)(next) ? (0,node_path__WEBPACK_IMPORTED_MODULE_2__.resolve)(next) : (0,node_path__WEBPACK_IMPORTED_MODULE_2__.resolve)((0,node_path__WEBPACK_IMPORTED_MODULE_2__.dirname)(current), next);
+    }
+    return { ...base, scope: 'unresolved' };
+}
+/** Severity of a symlink report: external targets are medium, everything else low. */
+function symlinkSeverity(report) {
+    return report.scope === 'external' ? 'medium' : 'low';
+}
+/** Human-readable description of a symlink, used in annotations and summaries. */
+function formatSymlink(report) {
+    const where = report.scope === 'external'
+        ? 'target outside the repository, not followed or scanned'
+        : report.scope === 'unresolved'
+            ? 'target could not be resolved (cyclic or too deep)'
+            : report.broken
+                ? 'broken link, target does not exist'
+                : 'target inside the repository, not followed or scanned';
+    return `${report.path}: symlink -> ${report.target} (${where})`;
+}
+/**
+ * Recursively scans a directory tree for malware indicators and reports every
+ * symbolic link. Skips binaries and ignored paths. Symlinks are never
+ * followed: they are classified by target and reported instead.
+ */
+function scanRepository(rootDir, options = {}) {
     const ignores = [...DEFAULT_IGNORE, ...(options.ignore ?? [])];
     const maxBytes = options.maxFileBytes ?? 2 * 1024 * 1024;
     const findings = [];
+    const symlinks = [];
     const walk = (dir) => {
-        for (const entry of (0,external_node_fs_.readdirSync)(dir, { withFileTypes: true })) {
-            const full = (0,external_node_path_namespaceObject.join)(dir, entry.name);
-            const rel = (0,external_node_path_namespaceObject.relative)(rootDir, full);
+        for (const entry of (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.readdirSync)(dir, { withFileTypes: true })) {
+            const full = (0,node_path__WEBPACK_IMPORTED_MODULE_2__.join)(dir, entry.name);
+            const rel = (0,node_path__WEBPACK_IMPORTED_MODULE_2__.relative)(rootDir, full);
             if (isIgnored(rel, ignores))
                 continue;
-            if (entry.isSymbolicLink())
+            if (entry.isSymbolicLink()) {
+                const report = classifySymlink(rootDir, rel);
+                if (report !== undefined)
+                    symlinks.push(report);
                 continue;
+            }
             if (entry.isDirectory()) {
                 walk(full);
                 continue;
             }
             if (!entry.isFile())
                 continue;
-            const stat = (0,external_node_fs_.lstatSync)(full);
+            const stat = (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.lstatSync)(full);
             if (stat.size > maxBytes)
                 continue;
-            const content = (0,external_node_fs_.readFileSync)(full, 'utf8');
+            const content = (0,node_fs__WEBPACK_IMPORTED_MODULE_1__.readFileSync)(full, 'utf8');
             if (content.includes('\u0000'))
                 continue; // binary
             findings.push(...scanText(rel.split('\\').join('/'), content, options));
         }
     };
     walk(rootDir);
-    return findings;
+    return { findings, symlinks };
+}
+/** Findings-only view of {@link scanRepository}, kept for existing callers. */
+function scanDirectory(rootDir, options = {}) {
+    return scanRepository(rootDir, options).findings;
 }
 /**
  * Parses `git log -p --unified=0` output into the lines each commit added,
@@ -28873,7 +29371,7 @@ function parseGitLogPatch(output) {
  */
 function scanGitHistory(repoDir, options = {}) {
     const ignores = [...DEFAULT_IGNORE, ...(options.ignore ?? [])];
-    const output = (0,external_node_child_process_namespaceObject.execFileSync)('git', [
+    const output = (0,node_child_process__WEBPACK_IMPORTED_MODULE_0__.execFileSync)('git', [
         '-C',
         repoDir,
         'log',
@@ -28969,21 +29467,61 @@ function renderFindingsSummaryMarkdown(findings, maxRows = 50, threshold = DEFAU
     return lines.join('\n');
 }
 /**
+ * Renders the symbolic links seen by a scan as a markdown table for the Action
+ * job summary. Returns an empty string when there are none, so callers can
+ * append it unconditionally.
+ */
+function renderSymlinksSummaryMarkdown(symlinks, maxRows = 50) {
+    if (symlinks.length === 0)
+        return '';
+    const external = symlinks.filter((symlink) => symlink.scope === 'external').length;
+    const lines = [
+        '## Symbolic links',
+        '',
+        `${symlinks.length} symbolic link(s), ${external} pointing outside the repository. ` +
+            'Links are reported, never followed or scanned.',
+        '',
+        '| Path | Target | Resolves to | Scope |',
+        '| --- | --- | --- | --- |',
+    ];
+    for (const symlink of symlinks.slice(0, maxRows)) {
+        const resolved = symlink.resolvedPath ?? (symlink.scope === 'unresolved' ? '(unresolved)' : '(broken)');
+        lines.push(`| ${escapeTableCell(symlink.path)} | ${escapeTableCell(symlink.target)} | ` +
+            `${escapeTableCell(resolved)} | ${symlink.scope}${symlink.broken ? ', broken' : ''} |`);
+    }
+    if (symlinks.length > maxRows) {
+        lines.push('', `…and ${symlinks.length - maxRows} more symbolic link(s) not shown.`);
+    }
+    return lines.join('\n');
+}
+/**
  * Builds the JSON report for tooling. Each finding carries exactly file, line,
  * rule, severity, and message; snippets are left out so leaked secrets are
- * never copied into a report artifact. Findings keep scan order.
+ * never copied into a report artifact. Findings keep scan order. Symbolic
+ * links are added under `symlinks` only when present, so reports without them
+ * keep their existing shape.
  */
-function buildJsonReport(findings) {
-    return {
+function buildJsonReport(findings, symlinks = []) {
+    const report = {
         version: 1,
         total: findings.length,
         blocking: findings.filter((finding) => isBlocking(finding)).length,
         findings: findings.map(({ file, line, rule, severity, message }) => ({ file, line, rule, severity, message })),
     };
+    if (symlinks.length > 0) {
+        report.symlinks = symlinks.map(({ path, target, resolvedPath, scope, broken }) => ({
+            path,
+            target,
+            resolvedPath,
+            scope,
+            broken,
+        }));
+    }
+    return report;
 }
 /** Serializes the JSON report (pretty-printed, trailing newline). */
-function renderFindingsJson(findings) {
-    return `${JSON.stringify(buildJsonReport(findings), null, 2)}\n`;
+function renderFindingsJson(findings, symlinks = []) {
+    return `${JSON.stringify(buildJsonReport(findings, symlinks), null, 2)}\n`;
 }
 
 
@@ -29042,6 +29580,13 @@ module.exports = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:async_h
 /***/ ((module) => {
 
 module.exports = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:buffer");
+
+/***/ }),
+
+/***/ 1421:
+/***/ ((module) => {
+
+module.exports = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:child_process");
 
 /***/ }),
 
@@ -29105,6 +29650,13 @@ module.exports = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:http2")
 /***/ ((module) => {
 
 module.exports = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:net");
+
+/***/ }),
+
+/***/ 6760:
+/***/ ((module) => {
+
+module.exports = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:path");
 
 /***/ }),
 

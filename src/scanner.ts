@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { basename, join, relative } from 'node:path';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /**
  * Malware protection scanner.
@@ -84,7 +84,8 @@ const ENTROPY_SKIP_FILES = new Set([
   'go.sum',
 ]);
 
-const DEFAULT_IGNORE = [
+/** Paths the tree walk skips by default, before any caller-supplied ignore. */
+export const DEFAULT_IGNORE = [
   '.git/',
   'node_modules/',
   'dist/',
@@ -92,6 +93,8 @@ const DEFAULT_IGNORE = [
   'src/scanner.ts',
   'test/scanner.test.ts',
   'test/scanner-extensions.test.ts',
+  'test/incremental.test.ts',
+  'test/symlinks.test.ts',
   'test/fixtures/',
 ];
 
@@ -470,26 +473,165 @@ export function scanText(file: string, content: string, options: ScanOptions = {
   return findings;
 }
 
-function isIgnored(relPath: string, ignores: string[]): boolean {
+/** True when a '/'-normalized repository-relative path matches an ignore entry. */
+export function isIgnored(relPath: string, ignores: string[]): boolean {
   const normalized = relPath.split('\\').join('/');
   return ignores.some((entry) => normalized === entry || normalized.startsWith(entry) || normalized.includes(entry));
 }
 
+/** Where a symbolic link's target lands relative to the scanned repository. */
+export type SymlinkScope = 'internal' | 'external' | 'unresolved';
+
+/** One symbolic link found during a scan. The link is reported, never followed. */
+export interface SymlinkReport {
+  /** Repository-relative, '/'-normalized path of the link itself. */
+  path: string;
+  /** Target exactly as stored in the link (relative or absolute). */
+  target: string;
+  /** Repository-relative path the link resolves to; null when unresolved. */
+  resolvedPath: string | null;
+  /** `internal` (inside the repository), `external` (escapes it), `unresolved`. */
+  scope: SymlinkScope;
+  /** True when the resolved target does not exist. */
+  broken: boolean;
+}
+
+/** Maximum links followed when resolving a chained link before calling it unresolved. */
+export const MAX_SYMLINK_CHAIN = 32;
+
+function isWithin(rootAbs: string, candidateAbs: string): boolean {
+  const rel = relative(rootAbs, candidateAbs);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/** True when `candidateAbs` is the repository root or lies inside it. */
+export function isInsideRoot(rootAbs: string, candidateAbs: string): boolean {
+  return isWithin(rootAbs, candidateAbs);
+}
+
+function toRepoPath(relPath: string): string {
+  return relPath.split('\\').join('/');
+}
+
 /**
- * Recursively scans a directory tree for malware indicators.
- * Skips binaries, symlinks, and ignored paths. Never follows symlinks.
+ * Classifies the symbolic link at `relPath` without following its target.
+ *
+ * The raw target is resolved hop by hop against the link's directory (absolute
+ * targets are taken as-is). Every hop is checked against the repository root
+ * before it is inspected, and the real path of each hop's parent is checked
+ * too, so a directory symlink cannot smuggle resolution outside the workspace.
+ * Targets outside the root are reported as `external` and never read; missing
+ * targets are `broken`; cycles and chains longer than MAX_SYMLINK_CHAIN are
+ * `unresolved`. Returns undefined when `relPath` is not a readable symlink or
+ * escapes the root.
  */
-export function scanDirectory(rootDir: string, options: ScanOptions = {}): Finding[] {
+export function classifySymlink(rootDir: string, relPath: string): SymlinkReport | undefined {
+  const rootAbs = resolve(rootDir);
+  const linkAbs = resolve(rootAbs, relPath);
+  if (!isWithin(rootAbs, linkAbs) || linkAbs === rootAbs) return undefined;
+  let target: string;
+  try {
+    target = readlinkSync(linkAbs);
+  } catch {
+    return undefined;
+  }
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(rootAbs);
+  } catch {
+    rootReal = rootAbs;
+  }
+  const base: SymlinkReport = {
+    path: toRepoPath(relative(rootAbs, linkAbs)),
+    target,
+    resolvedPath: null,
+    scope: 'internal',
+    broken: false,
+  };
+  const seen = new Set<string>([linkAbs]);
+  // A drive-qualified or UNC target on a platform where it is not absolute
+  // (e.g. a Windows path scanned on Linux) cannot be resolved against the
+  // repository and is never followed.
+  if (!isAbsolute(target) && (/^[A-Za-z]:[\\/]/.test(target) || target.startsWith('\\\\'))) {
+    return { ...base, scope: 'external' };
+  }
+  let current = isAbsolute(target) ? resolve(target) : resolve(dirname(linkAbs), target);
+  for (let depth = 0; depth < MAX_SYMLINK_CHAIN; depth++) {
+    if (!isWithin(rootAbs, current)) return { ...base, scope: 'external' };
+    try {
+      if (!isWithin(rootReal, realpathSync(dirname(current)))) {
+        return { ...base, scope: 'external' };
+      }
+    } catch {
+      // Missing parent: the lstat below reports the link as broken.
+    }
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch {
+      return { ...base, broken: true };
+    }
+    if (!stat.isSymbolicLink()) {
+      return { ...base, resolvedPath: toRepoPath(relative(rootAbs, current)) || '.' };
+    }
+    if (seen.has(current)) return { ...base, scope: 'unresolved' }; // cycle
+    seen.add(current);
+    let next: string;
+    try {
+      next = readlinkSync(current);
+    } catch {
+      return { ...base, scope: 'unresolved' };
+    }
+    current = isAbsolute(next) ? resolve(next) : resolve(dirname(current), next);
+  }
+  return { ...base, scope: 'unresolved' };
+}
+
+/** Severity of a symlink report: external targets are medium, everything else low. */
+export function symlinkSeverity(report: SymlinkReport): Severity {
+  return report.scope === 'external' ? 'medium' : 'low';
+}
+
+/** Human-readable description of a symlink, used in annotations and summaries. */
+export function formatSymlink(report: SymlinkReport): string {
+  const where =
+    report.scope === 'external'
+      ? 'target outside the repository, not followed or scanned'
+      : report.scope === 'unresolved'
+        ? 'target could not be resolved (cyclic or too deep)'
+        : report.broken
+          ? 'broken link, target does not exist'
+          : 'target inside the repository, not followed or scanned';
+  return `${report.path}: symlink -> ${report.target} (${where})`;
+}
+
+/** Result of a scan: malware findings plus every symbolic link that was seen. */
+export interface ScanResult {
+  findings: Finding[];
+  symlinks: SymlinkReport[];
+}
+
+/**
+ * Recursively scans a directory tree for malware indicators and reports every
+ * symbolic link. Skips binaries and ignored paths. Symlinks are never
+ * followed: they are classified by target and reported instead.
+ */
+export function scanRepository(rootDir: string, options: ScanOptions = {}): ScanResult {
   const ignores = [...DEFAULT_IGNORE, ...(options.ignore ?? [])];
   const maxBytes = options.maxFileBytes ?? 2 * 1024 * 1024;
   const findings: Finding[] = [];
+  const symlinks: SymlinkReport[] = [];
 
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
       const rel = relative(rootDir, full);
       if (isIgnored(rel, ignores)) continue;
-      if (entry.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink()) {
+        const report = classifySymlink(rootDir, rel);
+        if (report !== undefined) symlinks.push(report);
+        continue;
+      }
       if (entry.isDirectory()) {
         walk(full);
         continue;
@@ -504,7 +646,12 @@ export function scanDirectory(rootDir: string, options: ScanOptions = {}): Findi
   };
 
   walk(rootDir);
-  return findings;
+  return { findings, symlinks };
+}
+
+/** Findings-only view of {@link scanRepository}, kept for existing callers. */
+export function scanDirectory(rootDir: string, options: ScanOptions = {}): Finding[] {
+  return scanRepository(rootDir, options).findings;
 }
 
 export interface HistoryScanOptions extends ScanOptions {
@@ -683,6 +830,46 @@ export function renderFindingsSummaryMarkdown(
   return lines.join('\n');
 }
 
+/**
+ * Renders the symbolic links seen by a scan as a markdown table for the Action
+ * job summary. Returns an empty string when there are none, so callers can
+ * append it unconditionally.
+ */
+export function renderSymlinksSummaryMarkdown(symlinks: SymlinkReport[], maxRows = 50): string {
+  if (symlinks.length === 0) return '';
+  const external = symlinks.filter((symlink) => symlink.scope === 'external').length;
+  const lines: string[] = [
+    '## Symbolic links',
+    '',
+    `${symlinks.length} symbolic link(s), ${external} pointing outside the repository. ` +
+      'Links are reported, never followed or scanned.',
+    '',
+    '| Path | Target | Resolves to | Scope |',
+    '| --- | --- | --- | --- |',
+  ];
+  for (const symlink of symlinks.slice(0, maxRows)) {
+    const resolved =
+      symlink.resolvedPath ?? (symlink.scope === 'unresolved' ? '(unresolved)' : '(broken)');
+    lines.push(
+      `| ${escapeTableCell(symlink.path)} | ${escapeTableCell(symlink.target)} | ` +
+        `${escapeTableCell(resolved)} | ${symlink.scope}${symlink.broken ? ', broken' : ''} |`,
+    );
+  }
+  if (symlinks.length > maxRows) {
+    lines.push('', `…and ${symlinks.length - maxRows} more symbolic link(s) not shown.`);
+  }
+  return lines.join('\n');
+}
+
+/** One symbolic link in the machine-readable JSON report. */
+export interface JsonSymlinkReport {
+  path: string;
+  target: string;
+  resolvedPath: string | null;
+  scope: SymlinkScope;
+  broken: boolean;
+}
+
 /** One finding in the machine-readable JSON report. */
 export interface JsonReportFinding {
   file: string;
@@ -698,23 +885,37 @@ export interface JsonReport {
   total: number;
   blocking: number;
   findings: JsonReportFinding[];
+  /** Present only when the scan reported symbolic links. */
+  symlinks?: JsonSymlinkReport[];
 }
 
 /**
  * Builds the JSON report for tooling. Each finding carries exactly file, line,
  * rule, severity, and message; snippets are left out so leaked secrets are
- * never copied into a report artifact. Findings keep scan order.
+ * never copied into a report artifact. Findings keep scan order. Symbolic
+ * links are added under `symlinks` only when present, so reports without them
+ * keep their existing shape.
  */
-export function buildJsonReport(findings: Finding[]): JsonReport {
-  return {
+export function buildJsonReport(findings: Finding[], symlinks: SymlinkReport[] = []): JsonReport {
+  const report: JsonReport = {
     version: 1,
     total: findings.length,
     blocking: findings.filter((finding) => isBlocking(finding)).length,
     findings: findings.map(({ file, line, rule, severity, message }) => ({ file, line, rule, severity, message })),
   };
+  if (symlinks.length > 0) {
+    report.symlinks = symlinks.map(({ path, target, resolvedPath, scope, broken }) => ({
+      path,
+      target,
+      resolvedPath,
+      scope,
+      broken,
+    }));
+  }
+  return report;
 }
 
 /** Serializes the JSON report (pretty-printed, trailing newline). */
-export function renderFindingsJson(findings: Finding[]): string {
-  return `${JSON.stringify(buildJsonReport(findings), null, 2)}\n`;
+export function renderFindingsJson(findings: Finding[], symlinks: SymlinkReport[] = []): string {
+  return `${JSON.stringify(buildJsonReport(findings, symlinks), null, 2)}\n`;
 }

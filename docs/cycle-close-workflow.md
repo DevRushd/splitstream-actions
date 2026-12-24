@@ -29,7 +29,7 @@ time. Run cycle 0 manually because the schedule cannot supply since.
 | config_path | .github/splitstream.yml | Contributor registry path, relative to the checkout. |
 | rpc_url | Empty | Optional Soroban RPC override. Empty selects the endpoint for the registry network: SDF testnet or Gateway mainnet. |
 | manifest_dir | manifests | Generated manifest directory, relative to the checkout. |
-| malware_scan | true | Scan the checkout; findings at or above the severity threshold fail the action. |
+| malware_scan | true | Scan the checkout; findings at or above the severity threshold fail the action. Symbolic links are reported (never followed) in the run log and job summary. |
 | malware_scan_severity_threshold | high | Lowest severity that fails the scan: low, medium, high, or critical. Set medium to make medium findings block instead of warn. |
 
 config_path, rpc_url, manifest_dir, and malware_scan are not manual workflow

@@ -41,6 +41,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history so the incremental pull-request scan can resolve the
+          # PR base commit and its merge base. Without it the scan detects the
+          # shallow clone and falls back to the full tree.
+          fetch-depth: 0
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -51,12 +56,29 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # Scans the whole checkout (not just changed files) for leaked keys,
-      # download-and-run shell lines, reverse shells, cryptominers, obfuscated
-      # eval, and Unicode bidi-control characters. Fails on high/critical
-      # findings. Same scanner the Action runs before each cycle.
+      - name: Build scanner
+        run: npm run scan:build
+
+      # Pull requests scan only the files changed in the diff (added,
+      # modified, renamed, and copied files; deleted files are skipped and
+      # symlinks are reported, never followed). If the diff cannot be taken,
+      # the scanner falls back to the full tree and says why.
+      - name: Scan changed files
+        if: github.event_name == 'pull_request'
+        run: >-
+          npm run scan --
+          --incremental
+          --base "${{ github.event.pull_request.base.sha }}"
+          --head "${{ github.event.pull_request.head.sha }}"
+
+      # Pushes to main (and anything that is not a pull request) scan the
+      # whole checkout for leaked keys, download-and-run shell lines, reverse
+      # shells, cryptominers, obfuscated eval, and Unicode bidi-control
+      # characters. Fails on high/critical findings. Same scanner the Action
+      # runs before each cycle.
       - name: Scan checkout
-        run: npm run scan:ci
+        if: github.event_name != 'pull_request'
+        run: npm run scan
 
   contract:
     name: Soroban contract
